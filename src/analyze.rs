@@ -60,18 +60,26 @@ pub fn analyze_core_with_debug(
     let threads = coredump::threads(&notes, arch)?;
     let mapped = coredump::mapped_files(&notes, core.is_64bit())?;
 
+    let forced = force_libc
+        .map(|path| ForcePathLocator::from_mappings(&mapped, path))
+        .transpose()?;
+
     // Use the explicit runtime libc, or open the path recorded in the core.
     let ref_image = match libc_ref_path {
         Some(p) => Image::load(p)?,
         None => {
-            let path = mapped
-                .iter()
-                .find(|m| m.file_offset == 0 && looks_like_libc(&m.path))
-                .map(|m| strip_deleted(&m.path).to_string())
-                .ok_or_else(|| {
-                    Error::LibcNotFound("no libc mapping in core; pass --libc".to_string())
-                })?;
-            Image::load(Path::new(&path))
+            let path = if let Some(located) = &forced {
+                located.path.as_str()
+            } else {
+                mapped
+                    .iter()
+                    .find(|m| m.file_offset == 0 && looks_like_libc(&m.path))
+                    .map(|m| strip_deleted(&m.path))
+                    .ok_or_else(|| {
+                        Error::LibcNotFound("no libc mapping in core; pass --libc".to_string())
+                    })?
+            };
+            Image::load(Path::new(path))
                 .map_err(|_| Error::LibcNotFound(format!("could not open {path}; pass --libc")))?
         }
     };
@@ -96,8 +104,8 @@ pub fn analyze_core_with_debug(
         problems.push(Problem::MissingBuildId);
     }
 
-    let located = if let Some(path) = force_libc {
-        ForcePathLocator(path.to_string()).locate(&core, &identity)?
+    let located = if let Some(located) = forced {
+        located
     } else {
         NtFileLocator.locate(&core, &identity)?
     };
