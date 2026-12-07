@@ -129,7 +129,12 @@ impl<'a> Elf<'a> {
             if ph.p_type != PT_LOAD {
                 continue;
             }
-            let end = ph.p_vaddr.checked_add(ph.p_filesz)?;
+            // A damaged header can overflow; skip that one segment instead of
+            // bailing out for every address (which would look like "unmapped"
+            // and, for libc identification, turn into a bogus "no libc in core").
+            let Some(end) = ph.p_vaddr.checked_add(ph.p_filesz) else {
+                continue;
+            };
             if addr >= ph.p_vaddr && addr < end {
                 return Some((ph.p_vaddr, end));
             }
@@ -200,5 +205,59 @@ mod tests {
             Err(e) => panic!("expected NotElf, got {e:?}"),
             Ok(_) => panic!("expected NotElf, got Ok"),
         }
+    }
+
+    /// Build a minimal little-endian ELF64 with the given program headers and
+    /// `data` placed at file offset `data_offset`.
+    fn elf64_with_phdrs(phdrs: &[[u64; 7]], data_offset: u64, data: &[u8]) -> Vec<u8> {
+        let mut buf = vec![0u8; 64 + phdrs.len() * 56];
+        buf[0..4].copy_from_slice(b"\x7fELF");
+        buf[4] = 2; // ELFCLASS64
+        buf[5] = 1; // ELFDATA2LSB
+        buf[6] = 1; // EV_CURRENT
+        buf[16..18].copy_from_slice(&4u16.to_le_bytes()); // ET_CORE
+        buf[18..20].copy_from_slice(&62u16.to_le_bytes()); // EM_X86_64
+        buf[20..24].copy_from_slice(&1u32.to_le_bytes()); // e_version
+        buf[32..40].copy_from_slice(&64u64.to_le_bytes()); // e_phoff
+        buf[52..54].copy_from_slice(&64u16.to_le_bytes()); // e_ehsize
+        buf[54..56].copy_from_slice(&56u16.to_le_bytes()); // e_phentsize
+        buf[56..58].copy_from_slice(&(phdrs.len() as u16).to_le_bytes()); // e_phnum
+        for (i, ph) in phdrs.iter().enumerate() {
+            let base = 64 + i * 56;
+            for (field, value) in ph.iter().enumerate() {
+                let at = base + field * 8;
+                buf[at..at + 8].copy_from_slice(&value.to_le_bytes());
+            }
+        }
+        let need = usize::try_from(data_offset).unwrap() + data.len();
+        buf.resize(need, 0);
+        let start = usize::try_from(data_offset).unwrap();
+        buf[start..start + data.len()].copy_from_slice(data);
+        buf
+    }
+
+    #[test]
+    fn a_segment_with_an_overflowing_vaddr_does_not_hide_the_others() {
+        // A corrupt/damaged PT_LOAD whose `p_vaddr + p_filesz` overflows must be
+        // skipped, not treated as "no address is mapped": otherwise every later
+        // lookup (libc identification included) fails for a core that is
+        // otherwise perfectly readable.
+        // Program headers as raw 8-byte words:
+        // p_type|p_flags, p_offset, p_vaddr, p_paddr, p_filesz, p_memsz, p_align
+        let phdrs = [
+            [1, 0, u64::MAX - 0x10, 0, 0x1000, 0x1000, 0x1000],
+            [1, 0x200, 0x400000, 0, 0x200, 0x200, 0x1000],
+        ];
+        let buf = elf64_with_phdrs(&phdrs, 0x200, &[0u8; 0x200]);
+        let image = Image::from_bytes(buf).expect("synthetic ELF");
+        let elf = image.parse().expect("parse");
+
+        assert_eq!(
+            elf.segment_bounds(0x400000),
+            Some((0x400000, 0x400200)),
+            "the readable segment must still be found"
+        );
+        assert_eq!(elf.read_u64(0x400008).unwrap(), 0);
+        assert!(elf.segment_bounds(0x800000).is_none());
     }
 }
