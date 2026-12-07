@@ -25,7 +25,6 @@ use crate::glibc::DetectedLayout;
 use crate::problem::Problem;
 
 use super::fastbin::FastbinBinResult;
-use super::tcache::tcache_index_to_size;
 use super::walk::ChunkEvent;
 
 /// A running count/bytes total plus a size→count histogram.
@@ -46,9 +45,9 @@ impl SizeTally {
     }
 }
 
-pub struct BinTally {
+pub struct BinTally<S = u64> {
     pub index: u32,
-    pub size: u64,
+    pub size: S,
     pub count: u64,
     pub bytes: u64,
 }
@@ -58,7 +57,7 @@ pub struct FreeStats {
     pub tally: SizeTally,
     pub fastbins: Vec<BinTally>,
     pub tcache_threads: BTreeSet<i32>,
-    pub tcache_bins: Vec<BinTally>,
+    pub tcache_bins: Vec<BinTally<Option<u64>>>,
 }
 
 pub struct ArenaStats {
@@ -82,8 +81,7 @@ pub fn accumulate(
     let mut allocated = SizeTally::default();
     let mut free = SizeTally::default();
     let mut tcache_threads = BTreeSet::new();
-    // bin index → chunk count; the bucket size/bytes use the bin's nominal size.
-    let mut tcache_counts: BTreeMap<u32, u64> = BTreeMap::new();
+    let mut tcache_bins = BTreeMap::new();
     let mut fastbin_counts: BTreeMap<_, _> = fastbin_results
         .iter()
         .filter(|fb| fb.count != 0)
@@ -97,8 +95,18 @@ pub fn accumulate(
                 // Source 1: parked in a tcache bin, so really free.
                 free.add(ev.user_size);
                 tcache_threads.insert(thread_id);
-                let count = tcache_counts.entry(bin_index).or_default();
-                *count = count.saturating_add(1);
+                let bin = tcache_bins.entry(bin_index).or_insert(BinTally {
+                    index: bin_index,
+                    size: Some(ev.user_size),
+                    count: 0,
+                    bytes: 0,
+                });
+                // A large tcache bin can hold more than one chunk size.
+                if bin.size != Some(ev.user_size) {
+                    bin.size = None;
+                }
+                bin.count = bin.count.saturating_add(1);
+                bin.bytes = bin.bytes.saturating_add(ev.user_size);
                 continue;
             }
             if let Some((fb, count)) = fastbin_counts.get_mut(&ev.user_size) {
@@ -139,22 +147,6 @@ pub fn accumulate(
         });
     }
 
-    // Bucket size/bytes use the bin's nominal size (matching the reference
-    // tool's per-bin display); on a healthy heap this equals the chunks' actual
-    // size, but it avoids drift when a wrong-sized chunk is parked in a bin.
-    let tcache_bins = tcache_counts
-        .into_iter()
-        .map(|(index, count)| {
-            let size = tcache_index_to_size(layout, index);
-            BinTally {
-                index,
-                size,
-                count,
-                bytes: size.saturating_mul(count),
-            }
-        })
-        .collect();
-
     // Every walked chunk carries one header word of overhead.
     let overhead_count = events.len() as u64;
     let overhead_bytes = overhead_count.saturating_mul(header_size);
@@ -165,7 +157,7 @@ pub fn accumulate(
             tally: free,
             fastbins,
             tcache_threads,
-            tcache_bins,
+            tcache_bins: tcache_bins.into_values().collect(),
         },
         overhead_count,
         overhead_bytes,
@@ -188,6 +180,39 @@ mod tests {
             full_size: user_size + 8,
             prev_inuse_says_in_use: in_use,
         }
+    }
+
+    fn tcache_bins(index: u32, sizes: &[u64]) -> serde_json::Value {
+        let mut membership = HashMap::new();
+        let events: Vec<_> = sizes
+            .iter()
+            .enumerate()
+            .map(|(i, &size)| {
+                let addr = 0x10000 * (i as u64 + 1);
+                membership.insert(addr, (7, index));
+                event(addr, size, true)
+            })
+            .collect();
+        let (stats, problems) = accumulate(&test_layout(8), 0, &events, &membership, &[], true);
+        assert!(problems.is_empty());
+        let report = crate::report::model::ArenaReport::build(0, true, None, vec![], &[], &stats);
+        serde_json::to_value(report.free.tcache.bins).unwrap()
+    }
+
+    #[test]
+    fn large_tcache_bin_uses_observed_chunk_size() {
+        assert_eq!(
+            tcache_bins(66, &[4104; 7]),
+            serde_json::json!([{"index":66, "size":4104, "count":7, "bytes":28728}])
+        );
+    }
+
+    #[test]
+    fn mixed_tcache_bin_has_no_single_size() {
+        assert_eq!(
+            tcache_bins(66, &[4104, 4120, 4104]),
+            serde_json::json!([{"index":66, "size":null, "count":3, "bytes":12328}])
+        );
     }
 
     #[test]
@@ -228,7 +253,10 @@ mod tests {
         );
         assert_eq!(stats.free.tcache_bins.len(), 1);
         assert_eq!(stats.free.tcache_bins[0].count, 1);
+        assert_eq!(stats.free.tcache_bins[0].size, Some(24));
+        assert_eq!(stats.free.tcache_bins[0].bytes, 24);
         assert_eq!(stats.free.fastbins[0].count, 1);
+        assert_eq!(stats.free.fastbins[0].size, 24);
         // overhead: 4 chunks * 8.
         assert_eq!(stats.overhead_count, 4);
         assert_eq!(stats.overhead_bytes, 32);

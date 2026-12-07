@@ -266,15 +266,15 @@ impl AllocatedSummary {
 }
 
 #[derive(Serialize)]
-pub struct BinBucket {
+pub struct BinBucket<S = u64> {
     pub index: u32,
-    pub size: u64,
+    pub size: S,
     pub count: u64,
     pub bytes: u64,
 }
 
-impl BinBucket {
-    fn from_tally(b: &BinTally) -> Self {
+impl<S: Copy> BinBucket<S> {
+    fn from_tally(b: &BinTally<S>) -> Self {
         BinBucket {
             index: b.index,
             size: b.size,
@@ -289,7 +289,7 @@ impl BinBucket {
 #[derive(Serialize)]
 pub struct TcacheSummary {
     pub tcache_threads: Vec<i32>,
-    pub bins: Vec<BinBucket>,
+    pub bins: Vec<BinBucket<Option<u64>>>,
 }
 
 #[derive(Serialize)]

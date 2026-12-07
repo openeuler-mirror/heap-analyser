@@ -213,7 +213,7 @@ heap-analyser report core.1234 --libc libc.so.6.full
 | `free.count` / `.bytes` | 空闲 chunk 数及 payload 字节，涵盖全部三个来源：tcache、fastbin，以及普通空闲 chunk（unsorted/small/large bin 与已合并的空闲空间）。 |
 | `free.fastbins[]` | 每个 fastbin 的 `{ index, size, count, bytes }`（`size` 为 payload）；只统计堆遍历实际扫到的块，不列空 bin。 |
 | `free.tcache.tcache_threads` | 拥有此处所计 tcache 条目的线程 ID。 |
-| `free.tcache.bins[]` | 每个 tcache bin `{ index, size, count, bytes }`；只列非空 bin。 |
+| `free.tcache.bins[]` | 只列非空桶。`count` 是观察到的块数，`bytes` 是这些块的可用字节总和。块大小相同时，`size` 为该大小；同一桶内大小不同时为 `null`。 |
 | `free.size_histogram[]` | 覆盖**全部**空闲 chunk 的 payload 尺寸桶——三个来源合并统计。它**不等于** `fastbins` + `tcache`：普通空闲 chunk 在这里没有单独的数组，因此该直方图可能出现既不在 `fastbins[]`、也不在 `tcache.bins[]` 里的尺寸（如上例中的 312 字节桶）。 |
 | `overhead.count` / `.bytes` | chunk 总数，以及头部总开销（每个 chunk 一个 word）。 |
 
