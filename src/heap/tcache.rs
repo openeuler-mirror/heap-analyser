@@ -22,14 +22,10 @@ use crate::error::Result;
 use crate::glibc::DetectedLayout;
 use crate::problem::Problem;
 
-use super::fastbin::{fastbin_index_to_size, reveal};
+use super::fastbin::reveal;
 
 // Maximum configurable per-bin tcache count in glibc 2.38.
 const MAX_CHAIN: usize = u16::MAX as usize;
-
-pub fn tcache_index_to_size(layout: &DetectedLayout, i: u32) -> u64 {
-    fastbin_index_to_size(layout, i)
-}
 
 /// Resolve a thread's `tcache_perthread_struct` address.
 ///
@@ -81,7 +77,6 @@ fn read_tls_var(
 
 pub struct TcacheBinResult {
     pub index: u32,
-    pub size: u64,
     pub user_addrs: Vec<u64>,
 }
 
@@ -95,7 +90,6 @@ pub fn walk_tcache_bin(
 ) -> (TcacheBinResult, Vec<Problem>) {
     let mut result = TcacheBinResult {
         index: bin_index,
-        size: tcache_index_to_size(layout, bin_index),
         user_addrs: Vec::new(),
     };
     let mut problems = Vec::new();

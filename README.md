@@ -219,7 +219,7 @@ These fields are `null` when they cannot be read reliably. They depend on valida
 | `free.count` / `.bytes` | Free chunks and payload bytes, across all three sources: tcache, fastbins, and ordinary free chunks (the unsorted/small/large bins and coalesced free space). |
 | `free.fastbins[]` | Per fastbin `{ index, size, count, bytes }` (payload `size`); only chunks found by the heap walk are counted. Empty bins are omitted. |
 | `free.tcache.tcache_threads` | Thread IDs owning the tcache entries counted here. |
-| `free.tcache.bins[]` | Per tcache bin `{ index, size, count, bytes }`; only non-empty bins. |
+| `free.tcache.bins[]` | Per non-empty bin: `count` is the number of observed chunks and `bytes` is their total payload size. `size` is the common payload size, or `null` if the bin contains different sizes. |
 | `free.size_histogram[]` | Payload-size buckets over **all** free chunks — all three sources combined. It is *not* just `fastbins` + `tcache`: it also covers ordinary free chunks, which have no dedicated array here, so it can list sizes (like the 312-byte bucket above) that appear in neither `fastbins[]` nor `tcache.bins[]`. |
 | `overhead.count` / `.bytes` | Total chunk count and total header overhead (one word per chunk). |
 
