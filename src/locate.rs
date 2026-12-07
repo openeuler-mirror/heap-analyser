@@ -87,15 +87,23 @@ pub struct ForcePathLocator(pub String);
 impl LibcLocator for ForcePathLocator {
     fn locate(&self, core: &Elf<'_>, _want: &Identity) -> Result<LocatedLibc> {
         let mapped = coredump::mapped_files(&core.notes(), core.is_64bit())?;
-        match force_select(&mapped, &self.0) {
+        Self::from_mappings(&mapped, &self.0)
+    }
+}
+
+impl ForcePathLocator {
+    pub(crate) fn from_mappings(
+        mapped: &[coredump::MappedFile],
+        path: &str,
+    ) -> Result<LocatedLibc> {
+        match force_select(mapped, path) {
             Some(m) => Ok(LocatedLibc {
                 load_addr: m.start,
                 path: strip_deleted(&m.path).to_string(),
                 verified: false,
             }),
             None => Err(Error::LibcNotFound(format!(
-                "no mapping matches forced path '{}'",
-                self.0
+                "no mapping matches forced path '{path}'"
             ))),
         }
     }
