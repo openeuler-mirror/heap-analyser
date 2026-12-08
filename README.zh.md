@@ -53,10 +53,9 @@ relocation，会导致 tcache/线程数据不可用）仍会保持 `supported: t
 
 ## 获取一个可用的 libc
 
-生产环境的 libc 是 stripped 的（无符号），其运行期 relocation 位于单独的 debuginfo 文件里。
-两者单独都不够：
+生产环境的 libc 通常将调试信息单独打包。分析时需要两个文件：
 
-- stripped 的 `libc.so.6` 有 TLS relocation，但没有符号；
+- stripped 的 `libc.so.6` 有 TLS relocation，但缺少 malloc 内部符号；
 - `*.debug` 伴随文件有符号，但其 `.rela.dyn`/`.gnu.version_d` 是 `NOBITS`。
 
 可以直接同时传入两个文件：
@@ -88,7 +87,7 @@ heap-analyser report core.1234 --libc libc.so.6.full
 ```json
 {
   "schema_version": 1,
-  "tool_version": "0.1.0",
+  "tool_version": "1.0.0",
   "core_path": "./core.1234",
   "libc": {
     "path": "/usr/lib64/libc.so.6",
@@ -114,7 +113,7 @@ heap-analyser report core.1234 --libc libc.so.6.full
       "is_main": true,
       "system_mem": 8192,
       "attached_threads": [1234],
-      "heaps": { "count": 1, "total_bytes": 7248, "committed_bytes": 7248 },
+      "heaps": { "count": 1, "total_bytes": 7568, "committed_bytes": 7568 },
       "allocated": {
         "count": 7,
         "bytes": 6584,
