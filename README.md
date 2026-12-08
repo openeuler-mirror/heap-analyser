@@ -57,10 +57,10 @@ still leave `supported: true` — always read the `problems` array too.
 
 ## Getting a usable libc
 
-A production libc is stripped (no symbols) and its runtime relocations live in a
-separate debuginfo file. Neither alone is enough:
+A production libc usually comes with a separate debuginfo file. The analyser
+needs both:
 
-- the stripped `libc.so.6` has the TLS relocations but no symbols;
+- the stripped `libc.so.6` has the TLS relocations but lacks internal malloc symbols;
 - the `*.debug` companion has the symbols but its `.rela.dyn`/`.gnu.version_d`
   are `NOBITS`.
 
@@ -94,7 +94,7 @@ ordinary (unsorted/small/large) bin:
 ```json
 {
   "schema_version": 1,
-  "tool_version": "0.1.0",
+  "tool_version": "1.0.0",
   "core_path": "./core.1234",
   "libc": {
     "path": "/usr/lib64/libc.so.6",
@@ -120,7 +120,7 @@ ordinary (unsorted/small/large) bin:
       "is_main": true,
       "system_mem": 8192,
       "attached_threads": [1234],
-      "heaps": { "count": 1, "total_bytes": 7248, "committed_bytes": 7248 },
+      "heaps": { "count": 1, "total_bytes": 7568, "committed_bytes": 7568 },
       "allocated": {
         "count": 7,
         "bytes": 6584,
