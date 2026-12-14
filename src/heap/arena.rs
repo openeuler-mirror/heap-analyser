@@ -74,8 +74,15 @@ pub fn list(
                 break;
             }
         };
-        // Only a link back to main_arena (or a null terminator) is a clean end.
-        if next == main_addr || next == 0 {
+        // Even a single arena must link back to main_arena.
+        if next == main_addr {
+            break;
+        }
+        if next == 0 {
+            problems.push(Problem::HeapWalkTruncated {
+                arena: index - 1, // The current arena owns the null link.
+                reason: "arena next pointer is null".to_string(),
+            });
             break;
         }
         // A link to an already-seen node that isn't main_arena means the ring is
@@ -151,6 +158,26 @@ mod tests {
         assert_eq!(arenas.len(), 2);
         assert_eq!(arenas[1].malloc_state_addr, arena2);
         assert!(!arenas[1].is_main());
+    }
+
+    #[test]
+    fn null_link_truncates_the_arena_ring() {
+        let layout = test_layout(8);
+        let next_off = u64::from(layout.malloc_state_next_offset);
+        let arena2 = 0x50000;
+        let mut mem = FakeMem::new();
+        with_top(&mut mem, &layout, LIBC);
+        mem.set(arena2 + next_off, 0);
+
+        for (main_next, last_index) in [(0, 0), (arena2, 1)] {
+            mem.set(LIBC + next_off, main_next);
+            let (arenas, problems) = list(&mem, &layout, LIBC).unwrap();
+            assert_eq!(arenas.len(), last_index as usize + 1);
+            assert!(matches!(
+                problems.as_slice(),
+                [Problem::HeapWalkTruncated { arena, .. }] if *arena == last_index
+            ));
+        }
     }
 
     #[test]
