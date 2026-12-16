@@ -11,7 +11,8 @@ It reads glibc's internal structures (`malloc_state`, `malloc_par`, `_heap_info`
 `tcache_perthread_struct`) out of a core, so it needs a **reference libc with
 symbols** to know where those structures and their fields are.
 
-Currently tested on x86-64 Linux cores with glibc 2.38.
+Per-thread tcache reporting has been tested on x86-64 Linux cores with glibc
+2.38 through 2.44.
 
 ## Build
 
@@ -142,6 +143,9 @@ ordinary (unsorted/small/large) bin:
         ],
         "tcache": {
           "tcache_threads": [1234],
+          "by_thread": [
+            { "thread_id": 1234, "count": 10, "bytes": 432 }
+          ],
           "bins": [
             { "index": 0, "size": 24, "count": 7, "bytes": 168 },
             { "index": 4, "size": 88, "count": 3, "bytes": 264 }
@@ -218,15 +222,22 @@ These fields are `null` when they cannot be read reliably. They depend on valida
 | `allocated.size_histogram[]` | Buckets `{ size, count, bytes = size × count }`, ascending by payload size. |
 | `free.count` / `.bytes` | Free chunks and payload bytes, across all three sources: tcache, fastbins, and ordinary free chunks (the unsorted/small/large bins and coalesced free space). |
 | `free.fastbins[]` | Per fastbin `{ index, size, count, bytes }` (payload `size`); only chunks found by the heap walk are counted. Empty bins are omitted. |
-| `free.tcache.tcache_threads` | Thread IDs owning the tcache entries counted here. |
+| `free.tcache.tcache_threads` | IDs of threads holding cached chunks from this arena, in ascending order. These can differ from `attached_threads` after a cross-thread free. |
+| `free.tcache.by_thread[]` | One entry per `thread_id`, in the same order as `tcache_threads`. `count` is the number of chunks from this arena held in that thread's tcache. `bytes` is their total payload size. Only chunks found by the heap walk are counted. |
 | `free.tcache.bins[]` | Per non-empty bin: `count` is the number of observed chunks and `bytes` is their total payload size. `size` is the common payload size, or `null` if the bin contains different sizes. |
 | `free.size_histogram[]` | Payload-size buckets over **all** free chunks — all three sources combined. It is *not* just `fastbins` + `tcache`: it also covers ordinary free chunks, which have no dedicated array here, so it can list sizes (like the 312-byte bucket above) that appear in neither `fastbins[]` nor `tcache.bins[]`. |
 | `overhead.count` / `.bytes` | Total chunk count and total header overhead (one word per chunk). |
 
-Conventions: all `bytes` under `allocated`/`free`/`*_histogram` are **payload
-only** (they exclude the chunk header); `overhead.bytes` is the header total. As
-a result `allocated.count + free.count == overhead.count`, and `free.tcache` is
-always present with both arrays (empty when there is no tcache).
+All `bytes` under `allocated`, `free`, and `*_histogram` count **payload only**.
+`overhead.bytes` is the header total, and `allocated.count + free.count == overhead.count`.
+
+`free.tcache` is always present. Its three arrays are empty when no tcache chunks
+are identified. Check `problems` for incomplete TLS or heap traversal.
+
+`by_thread` and `bins` group the same cached chunks by thread and by size bin.
+In the example, thread 1234 holds 10 chunks totalling 432 bytes (168 + 264).
+These bytes are already included in `free.bytes`. To get a thread's total
+across the process, sum its `by_thread` entries across all arenas.
 
 `system_mem` includes allocated and free chunks, the top chunk, allocator
 metadata, and fragmentation. Direct-mmap allocations do not belong to an arena;

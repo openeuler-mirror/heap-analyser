@@ -115,6 +115,7 @@ pub struct DetectedLayout {
     pub narenas: SymbolInfo,
     pub narenas_limit: SymbolInfo,
     pub tcache: SymbolInfo,
+    pub(crate) tcache_dummy: SymbolInfo,
     pub tcache_key: SymbolInfo,
     pub thread_arena: SymbolInfo,
     /// Address holding the libc-relative TLS block offset (the target of the
@@ -133,9 +134,11 @@ struct Symbols {
     narenas: SymbolInfo,
     narenas_limit: SymbolInfo,
     tcache: SymbolInfo,
+    tcache_dummy: SymbolInfo,
     tcache_key: SymbolInfo,
     thread_arena: SymbolInfo,
     hugepage_config: SymbolInfo,
+    libc_version: SymbolInfo,
 }
 
 impl DetectedLayout {
@@ -223,6 +226,7 @@ impl DetectedLayout {
             narenas: symbols.narenas,
             narenas_limit: symbols.narenas_limit,
             tcache: symbols.tcache,
+            tcache_dummy: symbols.tcache_dummy,
             tcache_key: symbols.tcache_key,
             thread_arena: symbols.thread_arena,
             tp_off_reloc_addr,
@@ -230,19 +234,66 @@ impl DetectedLayout {
             problems,
         };
 
-        // Required offsets switch as one set. A failed extraction leaves the
-        // built-in layout untouched.
+        // Prefer the target build, including any backported layout changes.
         let dwarf_elf = debug.unwrap_or(elf);
         match dwarf::extract_layout(dwarf_elf, layout.capabilities.has_tcache) {
             Ok(dwarf) => layout.apply_dwarf(dwarf),
-            Err(error) => layout.problems.push(Problem::DwarfLayoutFallback {
-                reason: format!(
-                    "{error}; using built-in malloc layout. If it differs from this libc, \
-                     arena, heap and free chunk statistics may be inaccurate"
-                ),
-            }),
+            Err(error) => {
+                layout.adjust_builtin_offsets(elf, symbols.libc_version);
+                layout.problems.push(Problem::DwarfLayoutFallback {
+                    reason: format!(
+                        "{error}; using built-in malloc layout. If it differs from this libc, \
+                         arena, heap and free chunk statistics may be inaccurate"
+                    ),
+                });
+            }
         }
         layout
+    }
+
+    /// Select fallback offsets only when the target DWARF layout is unusable.
+    ///
+    /// ```text
+    /// Tested x86-64 builds    @ = byte offset within the containing struct
+    /// *-------*-----------*------*----------*----------*------*-------*------------*
+    /// | glibc | counter   | bins | @entries | fastbins | @top | @next | @sbrk_base |
+    /// *-------*-----------*------*----------*----------*------*-------*------------*
+    /// | 2.38  | counts    |   64 |      128 |       10 |   96 |  2160 |         96 |
+    /// | 2.39  | counts    |   64 |      128 |       10 |   96 |  2160 |         96 |
+    /// | 2.40  | counts    |   64 |      128 |       10 |   96 |  2160 |         96 |
+    /// | 2.41  | counts    |   64 |      128 |       10 |   96 |  2160 |         96 |
+    /// *-------*-----------*------*----------*----------*------*-------*------------*
+    /// | 2.42  | num_slots |   76 |      152 |       10 |   96 |  2160 |         96 |
+    /// *-------*-----------*------*----------*----------*------*-------*------------*
+    /// | 2.43  | num_slots |   76 |      152 |        0 |    8 |  2072 |        104 |
+    /// | 2.44  | num_slots |   76 |      152 |        0 |    8 |  2072 |        104 |
+    /// *-------*-----------*------*----------*----------*------*-------*------------*
+    ///   compact arena = 8-byte word AND sizeof(main_arena) == 2112
+    ///                   AND (__tcache_dummy present OR glibc 2.x, x >= 43)
+    ///   malloc_par    = sbrk_base at 96 + 8 (THP mode and padding) = 104
+    /// ```
+    ///
+    /// The bin columns count array heads.  These builds include THP fields.
+    /// Validated DWARF takes precedence, including for vendor backports.
+    fn adjust_builtin_offsets(&mut self, elf: &Elf<'_>, version: SymbolInfo) {
+        let minor = libc_minor(elf, version).or(match self.capabilities.version_source {
+            VersionSource::Detected(GlibcVersion { major: 2, minor }) => Some(minor),
+            _ => None,
+        });
+        let compact = self.word_size == 8
+            && self.main_arena.size == 2112
+            && (self.tcache_dummy.present || minor.is_some_and(|v| v >= 43));
+        if compact || minor.is_some_and(|v| v >= 42) {
+            self.tcache_max_bins = 64 + 12;
+            self.tcache_entries_offset = self.tcache_max_bins * 2;
+        }
+        if compact {
+            self.fastbin_count = 0;
+            self.fastbin_array_offset = 0;
+            self.malloc_state_top_offset = 8;
+            self.malloc_state_next_offset = 2072;
+            self.mp_sbrk_base_offset = 104;
+        }
     }
 
     fn apply_dwarf(&mut self, layout: dwarf::DwarfLayout) {
@@ -273,6 +324,28 @@ impl DetectedLayout {
             self.tcache_max_bins = bins;
         }
     }
+}
+
+/// Read the target release without executing the target libc.
+///
+/// ```text
+/// Target DWARF layout
+///   *-- valid -----> use member offsets and array lengths directly
+///   \-- unusable --> select built-in offsets
+///                    *-- __libc_version -> read bytes from runtime PT_LOAD
+///                    \-- unavailable --> use GLIBC_x.y as an ABI hint
+///
+/// Tested glibc 2.40     __libc_version = "2.40\0"    highest tag = GLIBC_2.39
+/// ```
+///
+/// The symbol behind `gnu_get_libc_version()` may come from matching
+/// debuginfo even when the bytes are only in the runtime ELF.
+fn libc_minor(elf: &Elf<'_>, version: SymbolInfo) -> Option<u32> {
+    let bytes = elf
+        .read_bytes(version.value, version.size.try_into().ok()?)
+        .ok()?;
+    let release = std::str::from_utf8(bytes.strip_suffix(&[0])?).ok()?;
+    release.strip_prefix("2.")?.parse().ok()
 }
 
 /// Check that a separate debug ELF belongs to the runtime libc.
@@ -385,13 +458,17 @@ fn fill_symbols(elf: &Elf<'_>, syms: &mut Symbols, problems: &mut Vec<Problem>) 
             continue;
         };
         let slot = match name {
+            "__libc_version" => &mut syms.libc_version,
             "main_arena" => &mut syms.main_arena,
             "mp_" => &mut syms.mp,
             "narenas" => &mut syms.narenas,
             "tcache" | "__tcache" => &mut syms.tcache,
+            "__tcache_dummy" => &mut syms.tcache_dummy,
             "tcache_key" => &mut syms.tcache_key,
             "thread_arena" => &mut syms.thread_arena,
-            "__malloc_hugepage_config" => &mut syms.hugepage_config,
+            // 2.38-2.43 -> __malloc_hugepage_config
+            // 2.44      -> __get_hugepage_config
+            "__malloc_hugepage_config" | "__get_hugepage_config" => &mut syms.hugepage_config,
             // Prefix match: LTO builds localise this as `narenas_limit.lto_priv.N`.
             _ if name.starts_with("narenas_limit") => &mut syms.narenas_limit,
             _ => continue,
@@ -467,6 +544,7 @@ pub(crate) fn test_layout(word_size: u32) -> DetectedLayout {
         narenas: SymbolInfo::default(),
         narenas_limit: SymbolInfo::default(),
         tcache: present(0),
+        tcache_dummy: SymbolInfo::default(),
         tcache_key: SymbolInfo::default(),
         thread_arena: present(0),
         tp_off_reloc_addr: Some(0),

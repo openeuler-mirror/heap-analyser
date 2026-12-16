@@ -27,19 +27,36 @@ use super::fastbin::reveal;
 // Maximum configurable per-bin tcache count in glibc 2.38.
 const MAX_CHAIN: usize = u16::MAX as usize;
 
-/// Resolve a thread's `tcache_perthread_struct` address.
+/// Resolve the TLS pointer and skip the two empty-cache sentinels.
 ///
-/// `Ok(0)` means the thread has no tcache yet (not an error); `Err` is a read
-/// failure the caller turns into `ThreadTlsResolutionFailed`. Preconditions
-/// (`tp_off_reloc_addr` present, `thread_tp != 0`) are the caller's; the
-/// defensive `Ok(0)` on a missing relocation just avoids reading a bogus offset.
+/// ```text
+/// glibc 2.38-2.42    uninitialized -> NULL
+/// glibc 2.43-2.44    D = libc base + __tcache_dummy.st_value
+///
+/// LP64 offsets        0       8                       760     768
+/// inactive (760 B)    *-------------------------------*
+/// disabled (760 B)            *-------------------------------*
+///                     ^       ^
+///                     |       \-- 1 byte of padding rounded up to 8
+///                     \---------- start of the union
+/// ```
+///
+/// The two views overlap in read-only storage.  A core may omit this page.
+/// On LP64 only D and D + 8 are sentinels.  Other non-null pointers follow
+/// the usual read path.  TLS read errors propagate to the caller.
 pub fn tcache_ptr(
     mem: &impl MemReader,
     layout: &DetectedLayout,
     libc_addr: u64,
     thread_tp: u64,
 ) -> Result<u64> {
-    read_tls_var(mem, layout, libc_addr, thread_tp, layout.tcache.value)
+    let ptr = read_tls_var(mem, layout, libc_addr, thread_tp, layout.tcache.value)?;
+    let dummy = layout.tcache_dummy;
+    let offset = ptr.wrapping_sub(libc_addr.wrapping_add(dummy.value));
+    if dummy.present && (offset == 0 || offset == u64::from(layout.word_size)) {
+        return Ok(0);
+    }
+    Ok(ptr)
 }
 
 /// Resolve a thread's current `thread_arena` (a `malloc_state` address). Same
@@ -211,7 +228,7 @@ mod tests {
 
     #[test]
     fn tcache_ptr_reads_through_tls() {
-        let layout = test_layout(8); // tp_off_reloc_addr Some(0), tcache.value 0
+        let mut layout = test_layout(8); // tp_off_reloc_addr Some(0), tcache.value 0
         let libc = 0x400000u64;
         let tp = 0x7f0000u64;
         let tp_offset = 0x40u64;
@@ -220,5 +237,13 @@ mod tests {
         mem.set(libc, tp_offset); // *reloc = libc_tp_offset
         mem.set(tp + tp_offset, base); // *(tp + off + 0) = tcache base
         assert_eq!(tcache_ptr(&mem, &layout, libc, tp).unwrap(), base);
+
+        layout.tcache_dummy.value = 0x200;
+        layout.tcache_dummy.present = true;
+        let dummy = libc + layout.tcache_dummy.value;
+        for (ptr, expected) in [(dummy, 0), (dummy + 8, 0), (dummy + 16, dummy + 16)] {
+            mem.set(tp + tp_offset, ptr);
+            assert_eq!(tcache_ptr(&mem, &layout, libc, tp).unwrap(), expected);
+        }
     }
 }
