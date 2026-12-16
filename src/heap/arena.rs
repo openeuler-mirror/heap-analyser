@@ -68,7 +68,7 @@ pub fn list(
             Ok(n) => n,
             Err(_) => {
                 problems.push(Problem::HeapWalkTruncated {
-                    arena: index,
+                    arena: index - 1,
                     reason: "next pointer unreadable".to_string(),
                 });
                 break;
@@ -89,7 +89,7 @@ pub fn list(
         // corrupt — record it rather than silently treating it as a clean end.
         if !visited.insert(next) {
             problems.push(Problem::HeapWalkTruncated {
-                arena: index,
+                arena: index - 1,
                 reason: "arena next pointer forms a mid-chain cycle".to_string(),
             });
             break;
@@ -101,7 +101,7 @@ pub fn list(
         // Verify the candidate is itself readable before trusting it as an arena.
         if mem.read_u64(next.wrapping_add(next_off)).is_err() {
             problems.push(Problem::HeapWalkTruncated {
-                arena: index,
+                arena: index - 1,
                 reason: "next arena malloc_state unreadable".to_string(),
             });
             break;
@@ -178,6 +178,71 @@ mod tests {
                 [Problem::HeapWalkTruncated { arena, .. }] if *arena == last_index
             ));
         }
+    }
+
+    #[test]
+    fn cycle_problem_arena_index_is_in_range() {
+        let layout = test_layout(8);
+        let next_off = u64::from(layout.malloc_state_next_offset);
+        let arena2 = 0x50000;
+        let mut mem = FakeMem::new();
+        with_top(&mut mem, &layout, LIBC);
+        mem.set(LIBC + next_off, arena2);
+        mem.set(arena2 + next_off, arena2); // points to itself, never back to main
+
+        let (arenas, problems) = list(&mem, &layout, LIBC).unwrap();
+        assert_eq!(arenas.len(), 2);
+        let arena = match &problems[0] {
+            Problem::HeapWalkTruncated { arena, .. } => *arena,
+            other => panic!("unexpected problem: {other:?}"),
+        };
+        assert!(
+            (arena as usize) < arenas.len(),
+            "problem arena={arena}, but arenas.len()={}",
+            arenas.len()
+        );
+    }
+
+    #[test]
+    fn unreadable_next_problem_arena_index_is_in_range() {
+        let layout = test_layout(8);
+        let mut mem = FakeMem::new();
+        with_top(&mut mem, &layout, LIBC);
+        // main_arena.next is not mapped, so reading it fails inside the ring walk.
+
+        let (arenas, problems) = list(&mem, &layout, LIBC).unwrap();
+        assert_eq!(arenas.len(), 1);
+        let arena = match &problems[0] {
+            Problem::HeapWalkTruncated { arena, .. } => *arena,
+            other => panic!("unexpected problem: {other:?}"),
+        };
+        assert!(
+            (arena as usize) < arenas.len(),
+            "problem arena={arena}, but arenas.len()={}",
+            arenas.len()
+        );
+    }
+
+    #[test]
+    fn unreadable_candidate_problem_arena_index_is_in_range() {
+        let layout = test_layout(8);
+        let next_off = u64::from(layout.malloc_state_next_offset);
+        let mut mem = FakeMem::new();
+        with_top(&mut mem, &layout, LIBC);
+        // main_arena.next points at an unmapped malloc_state.
+        mem.set(LIBC + next_off, 0xdead000);
+
+        let (arenas, problems) = list(&mem, &layout, LIBC).unwrap();
+        assert_eq!(arenas.len(), 1);
+        let arena = match &problems[0] {
+            Problem::HeapWalkTruncated { arena, .. } => *arena,
+            other => panic!("unexpected problem: {other:?}"),
+        };
+        assert!(
+            (arena as usize) < arenas.len(),
+            "problem arena={arena}, but arenas.len()={}",
+            arenas.len()
+        );
     }
 
     #[test]
