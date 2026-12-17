@@ -9,7 +9,7 @@ arena/direct-mmap 系统空间。
 它从 core 里读取 glibc 的内部结构（`malloc_state`、`malloc_par`、`_heap_info`、
 `tcache_perthread_struct`），因此需要一个**带符号的参考 libc** 来确定这些结构及其字段的位置。
 
-当前验证范围：x86-64 Linux core，glibc 2.38。
+线程级 tcache 统计已在 glibc 2.38 至 2.44 的 x86-64 Linux core 上验证。
 
 ## 构建
 
@@ -135,6 +135,9 @@ heap-analyser report core.1234 --libc libc.so.6.full
         ],
         "tcache": {
           "tcache_threads": [1234],
+          "by_thread": [
+            { "thread_id": 1234, "count": 10, "bytes": 432 }
+          ],
           "bins": [
             { "index": 0, "size": 24, "count": 7, "bytes": 168 },
             { "index": 4, "size": 88, "count": 3, "bytes": 264 }
@@ -211,14 +214,21 @@ heap-analyser report core.1234 --libc libc.so.6.full
 | `allocated.size_histogram[]` | 桶 `{ size, count, bytes = size × count }`，按 payload 尺寸升序。 |
 | `free.count` / `.bytes` | 空闲 chunk 数及 payload 字节，涵盖全部三个来源：tcache、fastbin，以及普通空闲 chunk（unsorted/small/large bin 与已合并的空闲空间）。 |
 | `free.fastbins[]` | 每个 fastbin 的 `{ index, size, count, bytes }`（`size` 为 payload）；只统计堆遍历实际扫到的块，不列空 bin。 |
-| `free.tcache.tcache_threads` | 拥有此处所计 tcache 条目的线程 ID。 |
+| `free.tcache.tcache_threads` | 当前缓存了该 arena 中空闲块的线程 ID，按升序排列。跨线程释放后，这些线程可能与 `attached_threads` 不同。 |
+| `free.tcache.by_thread[]` | 每个 `thread_id` 对应一条记录，顺序与 `tcache_threads` 一致。`count` 和 `bytes` 分别为该线程缓存的块数和可用字节总数，仅统计在当前 arena 中实际遍历到的块。 |
 | `free.tcache.bins[]` | 只列非空桶。`count` 是观察到的块数，`bytes` 是这些块的可用字节总和。块大小相同时，`size` 为该大小；同一桶内大小不同时为 `null`。 |
 | `free.size_histogram[]` | 覆盖**全部**空闲 chunk 的 payload 尺寸桶——三个来源合并统计。它**不等于** `fastbins` + `tcache`：普通空闲 chunk 在这里没有单独的数组，因此该直方图可能出现既不在 `fastbins[]`、也不在 `tcache.bins[]` 里的尺寸（如上例中的 312 字节桶）。 |
 | `overhead.count` / `.bytes` | chunk 总数，以及头部总开销（每个 chunk 一个 word）。 |
 
-约定：`allocated`/`free`/`*_histogram` 下的所有 `bytes` 都是 **payload 口径**（不含 chunk
-头）；`overhead.bytes` 才是头部总量。因此 `allocated.count + free.count == overhead.count`；
-`free.tcache` 恒定存在且两个数组都在（没有 tcache 时为空）。
+`allocated`、`free` 和 `*_histogram` 下的 `bytes` 只统计 **payload**，不含 chunk 头。
+`overhead.bytes` 是头部总量，块数满足 `allocated.count + free.count == overhead.count`。
+
+`free.tcache` 始终存在。没有识别到 tcache 缓存块时，三个数组均为空。
+请查看 `problems`，确认 TLS 解析或堆遍历是否完整。
+
+`by_thread` 和 `bins` 分别按线程和尺寸桶汇总同一批缓存块。上例中，线程 1234 缓存了
+10 个块，共 432 字节（168 + 264），已经计入 `free.bytes`。要计算某个线程在整个进程中的
+缓存总量，可跨所有 arena 汇总该线程的 `by_thread` 记录。
 
 `system_mem` 包含 allocated/free chunk、top chunk、元数据和碎片。direct-mmap allocation 不属于任何
 arena；secondary arena 的 heap 即使由 `mmap` 创建，仍计入对应 arena 的 `system_mem`。

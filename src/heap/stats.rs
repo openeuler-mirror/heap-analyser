@@ -19,7 +19,7 @@
 //!
 //! A partial heap walk only accounts for the chunks it reached.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 
 use crate::glibc::DetectedLayout;
 use crate::problem::Problem;
@@ -56,7 +56,8 @@ pub struct BinTally<S = u64> {
 pub struct FreeStats {
     pub tally: SizeTally,
     pub fastbins: Vec<BinTally>,
-    pub tcache_threads: BTreeSet<i32>,
+    /// Tcache holder TID -> (chunk count, payload bytes) for this arena.
+    pub tcache_by_thread: BTreeMap<i32, (u64, u64)>,
     pub tcache_bins: Vec<BinTally<Option<u64>>>,
 }
 
@@ -67,8 +68,26 @@ pub struct ArenaStats {
     pub overhead_bytes: u64,
 }
 
-/// `tcache_membership` maps a user address to the `(thread_id, bin_index)` that
-/// owns it, built globally before the arena loop.
+/// Count the cached chunks reached by this arena walk, grouped by holder and bin.
+///
+/// ```text
+/// next chunk's PREV_INUSE
+///   *-- 0 -> ordinary free
+///   \-- 1 -> look up the user address in all threads' tcache lists
+///              *-- miss -> fastbin match?  yes -> free    no -> allocated
+///              \-- hit  -> charge free once, then group the same chunk
+///                           *-- by_thread[TID] += (1, payload)
+///                           \-- bins[bin]      += (1, payload)
+///
+/// LP64 payload per arena chunk = (raw_size & ~7) - 8 bytes
+/// 2.38-2.41    small bin #0     2 * 24         =   48 B
+/// 2.42-2.44    large bin #66    4104 + 4120    = 8224 B
+/// ```
+///
+/// Tcache leaves `PREV_INUSE` set.  The walk determines the arena, while
+/// the address identifies the holder even after a cross-thread free.
+/// Only walked chunks count.  A large bin can mix sizes, so sum the
+/// observed payloads.  Thread and bin totals cover the same bytes.
 pub fn accumulate(
     layout: &DetectedLayout,
     arena_index: u32,
@@ -80,7 +99,7 @@ pub fn accumulate(
     let header_size = u64::from(layout.header_size);
     let mut allocated = SizeTally::default();
     let mut free = SizeTally::default();
-    let mut tcache_threads = BTreeSet::new();
+    let mut tcache_by_thread = BTreeMap::new();
     let mut tcache_bins = BTreeMap::new();
     let mut fastbin_counts: BTreeMap<_, _> = fastbin_results
         .iter()
@@ -94,7 +113,9 @@ pub fn accumulate(
             if let Some(&(thread_id, bin_index)) = tcache_membership.get(&ev.user_addr) {
                 // Source 1: parked in a tcache bin, so really free.
                 free.add(ev.user_size);
-                tcache_threads.insert(thread_id);
+                let (count, bytes) = tcache_by_thread.entry(thread_id).or_insert((0u64, 0u64));
+                *count = count.saturating_add(1);
+                *bytes = bytes.saturating_add(ev.user_size);
                 let bin = tcache_bins.entry(bin_index).or_insert(BinTally {
                     index: bin_index,
                     size: Some(ev.user_size),
@@ -156,7 +177,7 @@ pub fn accumulate(
         free: FreeStats {
             tally: free,
             fastbins,
-            tcache_threads,
+            tcache_by_thread,
             tcache_bins: tcache_bins.into_values().collect(),
         },
         overhead_count,
@@ -216,6 +237,31 @@ mod tests {
     }
 
     #[test]
+    fn tcache_by_thread_counts_only_walked_chunks() {
+        let events = [
+            event(0x100, 24, true),
+            event(0x200, 24, true),
+            event(0x300, 88, true),
+        ];
+        let membership = HashMap::from([
+            (0x100, (9, 0)),
+            (0x200, (7, 0)),
+            (0x300, (9, 4)),
+            (0x400, (7, 0)), // Cached but not walked in this arena.
+        ]);
+        let (stats, _) = accumulate(&test_layout(8), 0, &events, &membership, &[], true);
+        let report = crate::report::model::ArenaReport::build(0, true, None, vec![7], &[], &stats);
+        assert_eq!(report.free.tcache.tcache_threads, [7, 9]);
+        assert_eq!(
+            serde_json::to_value(report.free.tcache.by_thread).unwrap(),
+            serde_json::json!([
+                {"thread_id": 7, "count": 1, "bytes": 24},
+                {"thread_id": 9, "count": 2, "bytes": 112}
+            ])
+        );
+    }
+
+    #[test]
     fn splits_allocated_free_tcache_fastbin() {
         // Four walked chunks: two in use (one of them tcached), two free.
         let events = [
@@ -242,15 +288,7 @@ mod tests {
         assert_eq!(stats.allocated.bytes, 24);
         // free: tcache(1) + source3(1) + fastbin(1) = 3.
         assert_eq!(stats.free.tally.count, 3);
-        assert_eq!(
-            stats
-                .free
-                .tcache_threads
-                .iter()
-                .copied()
-                .collect::<Vec<_>>(),
-            vec![7]
-        );
+        assert_eq!(stats.free.tcache_by_thread, [(7, (1, 24))].into());
         assert_eq!(stats.free.tcache_bins.len(), 1);
         assert_eq!(stats.free.tcache_bins[0].count, 1);
         assert_eq!(stats.free.tcache_bins[0].size, Some(24));

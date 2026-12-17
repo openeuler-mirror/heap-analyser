@@ -114,7 +114,7 @@ impl Target {
                 "mmapped_mem",
             ],
             Target::HeapInfo => &["ar_ptr", "prev", "size", "mprotect_size"],
-            Target::Tcache => &["counts", "entries"],
+            Target::Tcache => &["counts", "num_slots", "entries"],
         }
     }
 }
@@ -906,23 +906,51 @@ struct MallocStateLayout {
     next: u64,
 }
 
+/// Match the arena by field placement.  Offsets below are in bytes on LP64.
+///
+/// ```text
+///         glibc 2.38-2.42                      glibc 2.43-2.44
+///    0  *--------------------------*      0  *--------------------------*
+///       | mutex + flags        8 B |         | mutex + flags        8 B |
+///    8  *--------------------------*      8  *--------------------------*
+///       | have_fastchunks+pad  8 B |         | top                      |
+///   16  *--------------------------*         | ...                      |
+///       | fastbinsY[10]   10 * 8 B |   2072  | next                     |
+///   96  *--------------------------*         | ...                      |
+///       | top                      |   2112  *--------------------------*
+///       | ...                      |
+/// 2160  | next                     |     Removed 8 + 10 * 8 = 88 bytes
+///       | ...                      |     top     96 - 88 =    8
+/// 2200  *--------------------------*     next  2160 - 88 = 2072
+/// ```
+///
+/// Accept an absent `fastbinsY` only when `top` follows the first word.
+/// Otherwise incomplete DWARF could hide fastbins and inflate live bytes.
 fn validate_malloc_state(
     structure: &Structure,
     word: u64,
 ) -> Result<MallocStateLayout, DwarfLayoutError> {
-    let fastbins = required_member(structure, "fastbinsY")?;
-    let (_, fastbin_count) = pointer_array(fastbins, structure.byte_size, word)?;
-    if fastbin_count == 0 || fastbin_count > MAX_FASTBINS {
-        return invalid("fastbinsY element count is out of range");
-    }
     let top = required_member(structure, "top")?;
     pointer(top, structure.byte_size, word)?;
     let next = required_member(structure, "next")?;
     pointer(next, structure.byte_size, word)?;
-    no_overlap(&[fastbins, top, next])?;
+
+    let has_fastbins = structure.members.iter().any(|m| m.name == "fastbinsY");
+    let (fastbins, fastbin_count) = if !has_fastbins && top.offset == word {
+        no_overlap(&[top, next])?;
+        (0, 0)
+    } else {
+        let bins = required_member(structure, "fastbinsY")?;
+        let (_, count) = pointer_array(bins, structure.byte_size, word)?;
+        if count > MAX_FASTBINS {
+            return invalid("fastbinsY element count is out of range");
+        }
+        no_overlap(&[bins, top, next])?;
+        (bins.offset, count)
+    };
     Ok(MallocStateLayout {
         size: structure.byte_size,
-        fastbins: fastbins.offset,
+        fastbins,
         fastbin_count,
         top: top.offset,
         next: next.offset,
@@ -988,8 +1016,35 @@ struct TcacheLayout {
     bins: u64,
 }
 
+/// Validate the array shapes.  Read the bin heads at the DWARF offset of `entries`.
+///
+/// ```text
+/// glibc          tcache_perthread_struct on LP64 (byte offsets)
+/// 2.38-2.41      0                       128                           640
+///                *-----------------------*-------------------------------*
+///                | counts[64]     64 * 2 | entries[64]            64 * 8 |
+///                *-----------------------*-------------------------------*
+/// 2.42-2.44      0                       152                           760
+///                *-----------------------*-------------------------------*
+///                | num_slots[76]  76 * 2 | entries[76]            76 * 8 |
+///                *-----------------------*-------------------------------*
+///                76 bins = 64 small + 12 large
+///
+/// Example        capacity = 7, two chunks cached
+/// 2.38-2.41      counts[i]    = 2         (occupied)
+/// 2.42-2.44      num_slots[i] = 7 - 2 = 5 (remaining)
+/// ```
+///
+/// Exactly one counter array must match `entries` in length.  The walk
+/// counts observed chunks directly, without reading counter values.
 fn validate_tcache(structure: &Structure, word: u64) -> Result<TcacheLayout, DwarfLayoutError> {
-    let counts = required_member(structure, "counts")?;
+    let mut counters = structure
+        .members
+        .iter()
+        .filter(|m| matches!(m.name.as_str(), "counts" | "num_slots"));
+    let (Some(counts), None) = (counters.next(), counters.next()) else {
+        return invalid("expected exactly one tcache counter array (counts or num_slots)");
+    };
     let (count_width, count_bins) = integer_array(counts, structure.byte_size)?;
     // glibc 2.28 used signed char counters; newer releases use wider unsigned
     // counters, so signedness alone does not identify an invalid layout.
@@ -998,7 +1053,7 @@ fn validate_tcache(structure: &Structure, word: u64) -> Result<TcacheLayout, Dwa
     }
     let entries = required_member(structure, "entries")?;
     let (_, entry_bins) = pointer_array(entries, structure.byte_size, word)?;
-    if count_bins == 0 || count_bins != entry_bins || entry_bins > MAX_TCACHE_BINS {
+    if count_bins != entry_bins || entry_bins > MAX_TCACHE_BINS {
         return invalid("tcache counts and entries dimensions differ or are out of range");
     }
     no_overlap(&[counts, entries])?;
@@ -1424,6 +1479,27 @@ mod tests {
         let layout = assemble_layout(&index, 8, true).unwrap();
         assert_eq!(layout.tcache_entries_offset, Some(64));
         assert_eq!(layout.tcache_max_bins, Some(64));
+    }
+
+    #[test]
+    fn accepts_slot_counters_and_an_arena_without_fastbins() {
+        let mut index = valid_index(TypeKind::Unsigned, 2, 64);
+        let state = &mut index.candidates.get_mut(&Target::MallocState).unwrap()[0];
+        state.members = vec![
+            member("top", 8, scalar_type(TypeKind::Pointer, 8)),
+            member("next", 104, scalar_type(TypeKind::Pointer, 8)),
+        ];
+        let cache = &mut index.candidates.get_mut(&Target::Tcache).unwrap()[0];
+        cache.byte_size = 760;
+        cache.members = vec![
+            member("num_slots", 0, array_type(TypeKind::Unsigned, 2, 76)),
+            member("entries", 152, array_type(TypeKind::Pointer, 8, 76)),
+        ];
+
+        let layout = assemble_layout(&index, 8, true).unwrap();
+        assert_eq!(layout.fastbin_count, 0);
+        assert_eq!(layout.tcache_entries_offset, Some(152));
+        assert_eq!(layout.tcache_max_bins, Some(76));
     }
 
     #[test]

@@ -196,6 +196,7 @@ impl ArenaReport {
                 fastbins: Vec::new(),
                 tcache: TcacheSummary {
                     tcache_threads: Vec::new(),
+                    by_thread: Vec::new(),
                     bins: Vec::new(),
                 },
                 size_histogram: Vec::new(),
@@ -284,11 +285,20 @@ impl<S: Copy> BinBucket<S> {
     }
 }
 
+/// Chunks from this arena held in one thread's tcache, regardless of its arena binding.
+#[derive(Serialize)]
+pub struct TcacheThreadSummary {
+    pub thread_id: i32,
+    pub count: u64,
+    pub bytes: u64,
+}
+
 /// Always this shape, even without tcache (empty arrays) — consumers never have
 /// to check whether the key exists, only whether the arrays are empty.
 #[derive(Serialize)]
 pub struct TcacheSummary {
     pub tcache_threads: Vec<i32>,
+    pub by_thread: Vec<TcacheThreadSummary>,
     pub bins: Vec<BinBucket<Option<u64>>>,
 }
 
@@ -303,12 +313,27 @@ pub struct FreeSummary {
 
 impl FreeSummary {
     fn from_free_stats(f: &FreeStats) -> Self {
+        // Sorted TID map -- unzip --*-- tcache_threads  (TID only)
+        //                           \-- by_thread       (TID, count, bytes)
+        let (tcache_threads, by_thread) = f
+            .tcache_by_thread
+            .iter()
+            .map(|(&thread_id, &(count, bytes))| {
+                let summary = TcacheThreadSummary {
+                    thread_id,
+                    count,
+                    bytes,
+                };
+                (thread_id, summary)
+            })
+            .unzip();
         FreeSummary {
             count: f.tally.count,
             bytes: f.tally.bytes,
             fastbins: f.fastbins.iter().map(BinBucket::from_tally).collect(),
             tcache: TcacheSummary {
-                tcache_threads: f.tcache_threads.iter().copied().collect(),
+                tcache_threads,
+                by_thread,
                 bins: f.tcache_bins.iter().map(BinBucket::from_tally).collect(),
             },
             size_histogram: buckets(&f.tally.histogram),
